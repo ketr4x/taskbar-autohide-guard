@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 
 namespace TaskbarAutoHideGuard
@@ -169,6 +170,7 @@ namespace TaskbarAutoHideGuard
         private const uint LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020;
         private const uint EXPLORER_AUTOHIDE_CONFLICT_RES_ID = 705;
         private const uint WM_COMMAND = 0x0111;
+        private const uint TDM_CLICK_BUTTON = 0x0466;
         private const int IDOK = 1;
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -196,6 +198,9 @@ namespace TaskbarAutoHideGuard
 
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -252,7 +257,7 @@ namespace TaskbarAutoHideGuard
             if (norm.Length == 0) return false;
 
             if (!string.IsNullOrEmpty(LocalizedConflictText) &&
-                string.Equals(norm, LocalizedConflictText, StringComparison.OrdinalIgnoreCase))
+                norm.IndexOf(LocalizedConflictText, StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return true;
             }
@@ -263,35 +268,10 @@ namespace TaskbarAutoHideGuard
                    norm.IndexOf("ukryty pasek narz", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        public static bool TryDismissIfMatching(IntPtr hWnd, string source)
+        private static bool DialogContainsConflictText(IntPtr hWnd)
         {
-            if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd)) return false;
-
-            var cls = new StringBuilder(64);
-            GetClassName(hWnd, cls, cls.Capacity);
-            if (!string.Equals(cls.ToString(), "#32770", StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            uint pid;
-            GetWindowThreadProcessId(hWnd, out pid);
-            try
-            {
-                using (Process proc = Process.GetProcessById((int)pid))
-                {
-                    if (!string.Equals(proc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
-                }
-            }
-            catch
-            {
-                return false;
-            }
-
-            bool matched = false;
+            // 1. Check legacy Win32 Static child controls (fast path)
+            bool matchedStatic = false;
             EnumChildWindows(hWnd, (child, lParam) =>
             {
                 var childCls = new StringBuilder(64);
@@ -301,16 +281,78 @@ namespace TaskbarAutoHideGuard
                     var sb = new StringBuilder(512);
                     if (GetWindowText(child, sb, sb.Capacity) > 0 && MatchesConflictMessage(sb.ToString()))
                     {
-                        matched = true;
+                        matchedStatic = true;
                         return false;
                     }
                 }
                 return true;
             }, IntPtr.Zero);
 
-            if (!matched) return false;
+            if (matchedStatic) return true;
+
+            // 2. ShellMessageBoxW on Windows 11 renders as a TaskDialog (DirectUIHWND),
+            // where text is only exposed through UI Automation, not GetWindowText.
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(hWnd);
+                if (root == null) return false;
+
+                AutomationElementCollection texts = root.FindAll(
+                    TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)
+                );
+                foreach (AutomationElement el in texts)
+                {
+                    string name = el.Current.Name;
+                    if (MatchesConflictMessage(name))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // Dialog may have closed while inspecting.
+            }
+
+            return false;
+        }
+
+        public static bool TryDismissIfMatching(IntPtr hWnd, string source, bool allowAnyProcessForTest = false)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd) || !IsWindowVisible(hWnd)) return false;
+
+            var cls = new StringBuilder(64);
+            GetClassName(hWnd, cls, cls.Capacity);
+            if (!string.Equals(cls.ToString(), "#32770", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!allowAnyProcessForTest)
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                try
+                {
+                    using (Process proc = Process.GetProcessById((int)pid))
+                    {
+                        if (!string.Equals(proc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            if (!DialogContainsConflictText(hWnd)) return false;
 
             PostMessage(hWnd, WM_COMMAND, (IntPtr)IDOK, IntPtr.Zero);
+            PostMessage(hWnd, TDM_CLICK_BUTTON, (IntPtr)IDOK, IntPtr.Zero);
             Program.Log("Dismissed Explorer auto-hide conflict popup (HWND=0x" + hWnd.ToInt64().ToString("X") + ", via " + source + ").");
             return true;
         }
@@ -413,11 +455,13 @@ namespace TaskbarAutoHideGuard
         private readonly WinEventDelegate _dialogHookDelegate;
         private readonly IntPtr _hDialogHook;
         private readonly System.Windows.Forms.Timer _checkTimer;
+        private readonly System.Windows.Forms.Timer _popupSweepTimer;
 
         private bool _displayIsOn = true;
         private int _suppressedOffScreenDisplayChanges;
         private int _checkStepIndex;
         private string _pendingReason = "startup";
+        private string _popupSweepReason = "dialog";
         private DateTime _burstStartUtc;
         private bool _disposed;
 
@@ -461,9 +505,35 @@ namespace TaskbarAutoHideGuard
             _checkTimer = new System.Windows.Forms.Timer();
             _checkTimer.Tick += OnCheckTimerTick;
 
+            // Defer UI Automation inspection off the WinEvent callback by 120ms so
+            // DirectUIHWND has finished initializing its text tree.
+            _popupSweepTimer = new System.Windows.Forms.Timer { Interval = 120 };
+            _popupSweepTimer.Tick += OnPopupSweepTimerTick;
+
             // Dismiss any already-open conflict dialog and verify initial state.
             PopupDismisser.DismissAllMatchingPopups("startup");
             ScheduleBurst("startup");
+        }
+
+        private void SchedulePopupSweep(string reason, int delayMs)
+        {
+            _popupSweepReason = reason;
+            _popupSweepTimer.Stop();
+            _popupSweepTimer.Interval = delayMs;
+            _popupSweepTimer.Start();
+        }
+
+        private void OnPopupSweepTimerTick(object sender, EventArgs e)
+        {
+            _popupSweepTimer.Stop();
+            try
+            {
+                PopupDismisser.DismissAllMatchingPopups(_popupSweepReason);
+            }
+            catch (Exception ex)
+            {
+                Program.Log("Popup sweep error: " + ex.Message);
+            }
         }
 
         private void OnDialogStart(
@@ -475,14 +545,7 @@ namespace TaskbarAutoHideGuard
             uint dwEventThread,
             uint dwmsEventTime)
         {
-            try
-            {
-                PopupDismisser.TryDismissIfMatching(hwnd, "EVENT_SYSTEM_DIALOGSTART");
-            }
-            catch
-            {
-                // Ignore transient window races.
-            }
+            SchedulePopupSweep("EVENT_SYSTEM_DIALOGSTART", 120);
         }
 
         private void OnDisplayOff(string source)
@@ -561,12 +624,12 @@ namespace TaskbarAutoHideGuard
             if (_taskbarCreatedMsg != 0 && m.Msg == (int)_taskbarCreatedMsg)
             {
                 Program.Log("Event: TaskbarCreated (explorer restarted)");
-                PopupDismisser.DismissAllMatchingPopups("TaskbarCreated");
+                SchedulePopupSweep("TaskbarCreated", 200);
                 ScheduleBurst("TaskbarCreated");
             }
             else if (m.Msg == WM_DISPLAYCHANGE)
             {
-                PopupDismisser.DismissAllMatchingPopups("WM_DISPLAYCHANGE");
+                SchedulePopupSweep("WM_DISPLAYCHANGE", 300);
                 if (!_displayIsOn)
                 {
                     _suppressedOffScreenDisplayChanges++;
@@ -633,6 +696,8 @@ namespace TaskbarAutoHideGuard
 
             _checkTimer.Stop();
             _checkTimer.Dispose();
+            _popupSweepTimer.Stop();
+            _popupSweepTimer.Dispose();
 
             if (_hDialogHook != IntPtr.Zero) UnhookWinEvent(_hDialogHook);
             if (_hConsoleDisplay != IntPtr.Zero) UnregisterPowerSettingNotification(_hConsoleDisplay);

@@ -4,7 +4,10 @@ $installDir = Join-Path $env:LOCALAPPDATA 'TaskbarAutoHideFix'
 $sourcePath = Join-Path $PSScriptRoot 'TaskbarAutoHideGuard.cs'
 $uninstallSrc = Join-Path $PSScriptRoot 'uninstall.ps1'
 $exePath = Join-Path $installDir 'TaskbarAutoHideGuard.exe'
-$cscPath = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$fxDir = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+$cscPath = Join-Path $fxDir 'csc.exe'
+$uiaClient = Join-Path $fxDir 'WPF\UIAutomationClient.dll'
+$uiaTypes = Join-Path $fxDir 'WPF\UIAutomationTypes.dll'
 
 if (-not (Test-Path $cscPath)) {
     throw "Could not find .NET Framework C# compiler at $cscPath"
@@ -17,7 +20,11 @@ Stop-Process -Name 'TaskbarAutoHideGuard' -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 200
 
 Write-Host "Compiling TaskbarAutoHideGuard.exe..."
-& $cscPath /nologo /target:winexe /optimize+ /warn:4 /out:$exePath /reference:System.Windows.Forms.dll $sourcePath
+& $cscPath /nologo /target:winexe /optimize+ /warn:4 /out:$exePath `
+    /reference:System.Windows.Forms.dll `
+    /reference:$uiaClient `
+    /reference:$uiaTypes `
+    $sourcePath
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE"
 }
